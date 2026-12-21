@@ -144,6 +144,36 @@ class TestScanner(TempDirCase):
         by_name = {f.name: f for f in scanner.scan(self.tmp, do_probe=False)}
         self.assertEqual(by_name["beta.MKV"].relative, os.path.join("nested", "beta.MKV"))
 
+    def test_nas_metadata_directories_are_not_scanned(self):
+        # The one that matters most: Synology writes generated video previews
+        # into @eaDir, and recycle bins hold videos the user already deleted.
+        # Either would otherwise be sorted into the destination as real media.
+        make_file(self.tmp, "@eaDir/SYNOPHOTO_FILM_preview.mp4")
+        make_file(self.tmp, "#recycle/deleted.mp4")
+        make_file(self.tmp, "Archive/@Recycle/old.mkv")
+        make_file(self.tmp, "Archive/.@__thumb/thumb.mp4")
+        make_file(self.tmp, "lost+found/orphan.mp4")
+
+        found = {f.name for f in scanner.scan(self.tmp, do_probe=False)}
+        self.assertEqual(found, {"alpha.mp4", "beta.MKV"})
+
+    def test_extra_skip_directories_can_be_supplied(self):
+        # TerraMaster and other firmware use names not in the built-in list.
+        make_file(self.tmp, "@vendorcache/preview.mp4")
+        self.assertIn("preview.mp4",
+                      {f.name for f in scanner.scan(self.tmp, do_probe=False)})
+
+        found = scanner.scan(self.tmp, do_probe=False, skip_directories=["@vendorcache"])
+        self.assertNotIn("preview.mp4", {f.name for f in found})
+
+    def test_supplied_skip_directories_add_to_the_defaults(self):
+        make_file(self.tmp, "@eaDir/preview.mp4")
+        make_file(self.tmp, "@custom/other.mp4")
+        found = {f.name for f in scanner.scan(
+            self.tmp, do_probe=False, skip_directories=["@custom"])}
+        self.assertNotIn("preview.mp4", found)   # still excluded by default
+        self.assertNotIn("other.mp4", found)     # excluded by the extra name
+
     def test_scan_rejects_a_path_that_is_not_a_directory(self):
         with self.assertRaises(NotADirectoryError):
             scanner.scan(self.tmp / "alpha.mp4", do_probe=False)
@@ -426,6 +456,49 @@ class TestApplyAndUndo(TempDirCase):
         results = organizer.undo(self.journal, dry_run=False)
         self.assertEqual(len(results["failed"]), 1)
         self.assertEqual((self.source / "a.mp4").stat().st_size, 1)
+    def test_a_same_volume_move_is_flagged_as_cheap(self):
+        plan = organizer.plan_moves(self.files, self.dest, "resolution")
+        self.assertTrue(all(not m.cross_volume for m in plan.moves))
+        self.assertEqual(plan.to_dict()["cross_volume"], 0)
+
+    def test_a_cross_volume_move_is_flagged_so_the_plan_can_warn(self):
+        # Crossing volumes means every byte is copied — on a NAS the
+        # difference between instant and an hour, so the UI must say so.
+        with unittest.mock.patch.object(organizer, "_same_volume", return_value=False):
+            plan = organizer.plan_moves(self.files, self.dest, "resolution")
+        self.assertTrue(all(m.cross_volume for m in plan.moves))
+        self.assertEqual(plan.to_dict()["cross_volume"], 2)
+
+    def test_a_cross_volume_move_still_lands_correctly(self):
+        with unittest.mock.patch.object(organizer, "_same_volume", return_value=False):
+            plan = organizer.plan_moves(self.files, self.dest, "resolution")
+            organizer.apply_plan(plan, dry_run=False, journal_path=self.journal)
+        self.assertTrue((self.dest / "4K" / "a.mp4").exists())
+        self.assertFalse((self.source / "a.mp4").exists())
+        self.assertEqual((self.dest / "4K" / "a.mp4").stat().st_size, 10)
+
+    def test_an_interrupted_cross_volume_copy_leaves_no_partial_file(self):
+        # A half-copied file at the destination would look like a finished
+        # one. Staging under a temporary name means it never can.
+        def explode(source, destination, *args, **kwargs):
+            Path(destination).write_bytes(b"half")  # partial transfer
+            raise OSError("disk full")
+
+        plan = organizer.plan_moves(self.files[:1], self.dest, "resolution")
+        with unittest.mock.patch.object(organizer, "_same_volume", return_value=False), \
+             unittest.mock.patch.object(organizer.shutil, "copy2", side_effect=explode):
+            results = organizer.apply_plan(plan, dry_run=False, journal_path=self.journal)
+
+        self.assertEqual(len(results["failed"]), 1)
+        self.assertFalse((self.dest / "4K" / "a.mp4").exists())
+        self.assertEqual(list((self.dest / "4K").glob("*.partial*")), [])
+        # The source is untouched, so nothing was lost.
+        self.assertTrue((self.source / "a.mp4").exists())
+
+    def test_same_volume_detection_handles_an_unreadable_path(self):
+        # Answering "no" only costs a slower but still correct transfer.
+        self.assertFalse(organizer._same_volume(self.tmp / "ghost", self.tmp))
+
     def test_undo_removes_the_bucket_folders_it_emptied(self):
         organizer.apply_plan(self.plan, dry_run=False, journal_path=self.journal)
         self.assertTrue((self.dest / "4K").is_dir())
@@ -552,12 +625,15 @@ class TestServiceConfinement(TempDirCase):
                 "rule": "extension",
             })
 
-    def test_each_service_gets_its_own_token(self):
-        from video_sorter.server import SorterService
+    def test_a_service_with_no_credentials_requires_no_login(self):
+        self.assertFalse(self.service.require_auth)
 
-        other = SorterService(self.root, use_cache=False)
-        self.assertNotEqual(self.service.token, other.token)
-        self.assertGreaterEqual(len(self.service.token), 24)
+    def test_sessions_are_unique_per_login(self):
+        first, first_csrf = self.service.sessions.create("kory")
+        second, second_csrf = self.service.sessions.create("kory")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first_csrf, second_csrf)
+        self.assertGreaterEqual(len(first), 24)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,10 @@ python3 -m video_sorter sort ~/Videos --into ~/Videos/Sorted --by year --apply
 # Change your mind
 python3 -m video_sorter undo --latest          # dry run
 python3 -m video_sorter undo --latest --apply
+
+# Set the web UI login (prompts; never echoes the password)
+python3 -m video_sorter passwd
+python3 -m video_sorter passwd --print-hash    # for a container's environment
 ```
 
 ### Grouping rules (`--by`)
@@ -83,18 +87,100 @@ The sorter moves files, so it is deliberately conservative:
 - **One failure does not strand the rest.** An unwritable file is recorded and
   the run continues.
 
+## Running it on a NAS
+
+The app needs only the standard library, so it runs directly on most NAS
+firmware. Docker is the least fiddly route and the one these files assume.
+
+```bash
+# 1. Set a login. Keep the two lines it prints in a .env beside the compose file.
+docker compose run --rm sorter passwd --print-hash
+
+# 2. Point the media volume at your share, then:
+docker compose up -d
+```
+
+Edit `docker-compose.yml` first:
+
+- **The media path.** Find your share with `df -h | grep -i mnt`. On
+  TerraMaster TOS volumes usually live under `/mnt`, but the exact name
+  depends on your RAID layout — check rather than assume.
+- **PUID/PGID.** Set these to the user that owns the share. Files moved by the
+  wrong user become files your other apps and SMB clients cannot write.
+
+Without Docker, copy the `video_sorter/` directory onto the NAS and run it
+with the system Python (3.10 or newer):
+
+```bash
+python3 -m video_sorter passwd
+python3 -m video_sorter serve /mnt/md0/Video --host 0.0.0.0
+```
+
+### Vendor metadata folders
+
+NAS firmware scatters metadata directories through media shares, and some of
+them contain real video files — Synology's `@eaDir` holds generated previews,
+and recycle bins hold videos you already deleted. Sorting those into your
+library would be worse than useless, so they are skipped: `@eaDir`, `#recycle`,
+`@Recycle`, `.@__thumb`, `@Transcode`, `_@TRASH`, `lost+found` and others.
+
+If your firmware uses a name that is not on that list, add it:
+
+```bash
+# See what your NAS actually creates:
+find /mnt/md0/Video -maxdepth 3 -type d -name '@*' -o -maxdepth 3 -type d -name '#*'
+
+python3 -m video_sorter list /mnt/md0/Video --skip-dir '@whatever'
+```
+
+Always run a scan and check the file list before sorting anything.
+
+### Moving between volumes
+
+A move within one volume is a rename: instant, no data copied. A move to a
+**different** volume copies every byte, which for a media library can take
+hours. The plan marks those with ⇄ and totals how much would actually be
+transferred, so you can decide before committing. The copy is staged under a
+temporary name and renamed into place only once complete, so an interrupted
+transfer never leaves a half-written file that looks finished.
+
 ## Security
 
 The server can move files, so:
 
-- It binds to **127.0.0.1** by default. Binding elsewhere prints a warning.
+- **Binding beyond loopback requires a login.** The server refuses to start
+  on `0.0.0.0` with no password configured, because forgetting is the
+  expensive mistake. `--no-auth` overrides it deliberately, with a loud banner.
+- **Passwords are scrypt hashes.** Nothing stores a plaintext password.
+  Wrong-username and wrong-password give the same message, so the login
+  cannot be used to discover which usernames exist, and five failures lock
+  that client out for fifteen minutes.
+- **Two separate secrets.** An HttpOnly, SameSite=Strict session cookie proves
+  who you are; a CSRF token embedded in the page and echoed in a header proves
+  the request came from the sorter's own page. A stolen cookie alone is not
+  enough, and page scripts cannot read the cookie at all.
+- **Plain HTTP is not encrypted.** On a LAN that is usually fine, but your
+  password does cross the network in the clear. Pass `--tls-cert` and
+  `--tls-key` for HTTPS; the session cookie then gains `Secure` automatically.
 - All file access is **confined to `--root`** (defaults to the directory you
   opened). Traversal and symlinks pointing outside it are refused.
-- Every API call must carry a **per-process token** embedded in the page, so
-  another site the user has open cannot drive it. Cross-origin requests are
-  rejected outright.
 - `apply` **re-plans server-side** from the same inputs rather than trusting a
   plan sent by the client.
+- The pages load **no inline script or style and nothing from a CDN**, under a
+  Content-Security-Policy of `script-src 'self'`.
+
+### Where things are kept
+
+Honours the XDG base directory variables, which is what lets the container
+put all three on a mounted volume rather than in a disposable layer:
+
+| What | Default | Container |
+|------|---------|-----------|
+| Credentials | `~/.config/video_sorter/auth.json` (mode 600) | `/config/video_sorter/` |
+| ffprobe cache | `~/.cache/video_sorter/` | `/config/cache/` |
+| Undo journals | `~/.local/share/video_sorter/journals/` | `/config/data/` |
+
+Losing the journals means losing the ability to undo, so keep that volume.
 
 ## Layout
 
@@ -104,9 +190,12 @@ The server can move files, so:
 | `scanner.py` | directory walking, parallel probing, the probe cache |
 | `sorter.py` | sort keys, filters, summary stats |
 | `organizer.py` | move planning, collision handling, apply, journal, undo |
-| `server.py` | the local HTTP API and its confinement rules |
-| `cli.py` | `serve` / `list` / `sort` / `undo` |
-| `static/` | the interface — `index.html`, `app.css`, `app.js` |
+| `server.py` | the local HTTP API, its confinement rules and TLS |
+| `auth.py` | password hashing, sessions, CSRF, login throttling |
+| `paths.py` | XDG config/cache/data locations |
+| `cli.py` | `serve` / `list` / `sort` / `undo` / `passwd` |
+| `static/` | the interface, and the `login.html` airlock |
+| `Dockerfile`, `docker-compose.yml` | NAS deployment |
 
 ## Tests
 

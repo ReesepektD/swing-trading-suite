@@ -1,0 +1,40 @@
+# Stellar Sorter on a NAS.
+#
+#   1. Set a password:
+#        docker compose run --rm sorter passwd --print-hash
+#      Put the two lines it prints into a .env file beside this one.
+#   2. Point the media volume at your share.
+#   3. docker compose up -d
+#
+# The container is given only the share you name below — it cannot see the
+# rest of the NAS, and --root inside the app confines it further.
+
+services:
+  sorter:
+    build:
+      context: .
+      args:
+        # Match the user that owns your media share, so moved files keep
+        # ownership your other apps and SMB clients still expect.
+        PUID: "${PUID:-1000}"
+        PGID: "${PGID:-1000}"
+    container_name: stellar-sorter
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      # Bind to the NAS's LAN address. Use 127.0.0.1:8770:8770 instead if you
+      # would rather reach it through an SSH tunnel or a reverse proxy.
+      - "8770:8770"
+    volumes:
+      # CHANGE THIS to your media share. TerraMaster volumes usually live
+      # under /mnt — check with:  df -h | grep -i mnt
+      - /mnt/md0/Video:/media
+      - ./config:/config
+    environment:
+      # From `passwd --print-hash`. Keep these in .env, not in this file.
+      VIDEO_SORTER_USERNAME: "${VIDEO_SORTER_USERNAME}"
+      VIDEO_SORTER_PASSWORD_HASH: "${VIDEO_SORTER_PASSWORD_HASH}"
+      TZ: "${TZ:-UTC}"
+    # Nothing here needs to write outside its volumes or gain privileges.
+    security_opt:
+      - no-new-privileges:true

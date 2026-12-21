@@ -167,7 +167,8 @@ body {
 .field__row { display: flex; gap: 7px; }
 .field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
-input[type="text"], input[type="search"], input[type="number"], select {
+input[type="text"], input[type="search"], input[type="number"],
+input[type="password"], select {
   width: 100%; padding: 9px 11px;
   font-family: var(--sans); font-size: 13px; color: var(--star);
   background: rgba(4,6,16,.66);
@@ -400,6 +401,7 @@ input[type="checkbox"] { accent-color: var(--plasma); cursor: pointer; width: 15
 .grid--plan td { font-size: 11.5px; }
 .grid--plan .arrow { color: var(--ion); }
 .grid--plan .renamed { color: var(--quasar); }
+.grid--plan .crossing { color: var(--nova); font-weight: 600; }
 
 .browse { margin: 0; padding: 0; list-style: none; }
 .browse li {

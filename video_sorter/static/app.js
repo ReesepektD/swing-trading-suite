@@ -27,11 +27,16 @@
       ...options,
       headers: {
         "Content-Type": "application/json",
-        "X-Sorter-Token": window.SORTER_TOKEN,
+        "X-Sorter-Token": document.body.dataset.token || "",
         ...(options.headers || {}),
       },
     });
     const payload = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      // The session expired or was revoked — back to the airlock.
+      location.replace("/");
+      throw new Error("session expired");
+    }
     if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
     return payload;
   }
@@ -339,6 +344,7 @@
   }
 
   function showPlan(plan) {
+    const byPath = new Map(state.files.map((f) => [f.path, f]));
     $("#plan-summary").textContent =
       `${plan.count} file${plan.count === 1 ? "" : "s"} will be ${plan.action}d into ${plan.destination_root} — ${plan.rule_label.toLowerCase()}.`;
 
@@ -360,6 +366,13 @@
       const from = cell(move.name);
       const to = document.createElement("td");
       to.className = move.renamed ? "renamed" : "";
+      if (move.cross_volume) {
+        const mark = document.createElement("span");
+        mark.className = "crossing";
+        mark.textContent = "⇄ ";
+        mark.title = "Different volume — the file is copied, then the original removed";
+        to.append(mark);
+      }
       const arrow = document.createElement("span");
       arrow.className = "arrow";
       arrow.textContent = "→ ";
@@ -373,6 +386,16 @@
     const parts = [];
     if (renamed) parts.push(`${renamed} renamed to avoid a collision`);
     if (plan.skipped.length) parts.push(`${plan.skipped.length} already in place`);
+    if (plan.cross_volume) {
+      // Crossing volumes copies every byte rather than renaming — on a NAS
+      // that is the difference between instant and a very long wait.
+      const bytes = plan.moves
+        .filter((m) => m.cross_volume)
+        .reduce((sum, m) => sum + (byPath.get(m.source)?.size || 0), 0);
+      parts.push(
+        `${plan.cross_volume} cross different volumes — ${humanSize(bytes)} will be copied, not moved`
+      );
+    }
     $("#plan-warning").textContent = parts.join(" · ");
 
     $("#apply-btn").disabled = plan.count === 0;
@@ -523,6 +546,14 @@
       browseTarget = "#scan-path";
       browse($("#scan-path").value.trim() || null);
     });
+    $("#logout-btn").addEventListener("click", async () => {
+      try {
+        await post("/api/logout", {});
+      } finally {
+        location.replace("/");
+      }
+    });
+
     $("#browse-pick").addEventListener("click", () => {
       if (browseCurrent) $(browseTarget).value = browseCurrent;
       closeModal("#browse-modal");
@@ -539,66 +570,9 @@
     render();
   }
 
-  /* ── Starfield ─────────────────────────────────────────────────────── */
-
-  function starfield() {
-    const canvas = $("#starfield");
-    const ctx = canvas.getContext("2d");
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    let stars = [], width = 0, height = 0;
-
-    function seed() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = canvas.clientWidth;
-      height = canvas.clientHeight;
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      const count = Math.min(340, Math.round((width * height) / 5200));
-      stars = Array.from({ length: count }, () => ({
-        x: Math.random() * width,
-        y: Math.random() * height,
-        radius: Math.random() * 1.15 + 0.25,
-        // Far stars are dimmer and drift slower — cheap parallax.
-        depth: Math.random(),
-        phase: Math.random() * Math.PI * 2,
-      }));
-    }
-
-    function draw(time) {
-      ctx.clearRect(0, 0, width, height);
-      for (const star of stars) {
-        if (!still) {
-          star.y += (0.012 + star.depth * 0.05);
-          if (star.y > height + 2) { star.y = -2; star.x = Math.random() * width; }
-        }
-        const twinkle = still ? 0.7 : 0.55 + Math.sin(time / 900 + star.phase) * 0.35;
-        const alpha = (0.25 + star.depth * 0.6) * twinkle;
-        ctx.beginPath();
-        ctx.arc(star.x, star.y, star.radius * (0.55 + star.depth * 0.7), 0, Math.PI * 2);
-        ctx.fillStyle = star.depth > 0.86
-          ? `rgba(196, 181, 253, ${alpha})`   // a few violet giants
-          : `rgba(226, 232, 255, ${alpha})`;
-        ctx.fill();
-      }
-      if (!still) requestAnimationFrame(draw);
-    }
-
-    seed();
-    requestAnimationFrame(draw);
-
-    let resizeTimer = null;
-    window.addEventListener("resize", () => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => { seed(); if (still) draw(0); }, 180);
-    });
-  }
-
   /* ── Boot ──────────────────────────────────────────────────────────── */
 
   async function boot() {
-    starfield();
     wire();
     try {
       const info = await api("/api/health");
@@ -618,6 +592,7 @@
         probe.title = "Install ffmpeg to read duration, resolution and codec";
         $("#opt-probe").checked = false;
       }
+      $("#logout-btn").hidden = !info.auth_enabled;
       log(`sorter online · confined to ${info.root}`, "ok");
       if (info.start_path) scan();
     } catch (error) {

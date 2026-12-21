@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .metadata import UNKNOWN, VideoFile
+from .paths import data_dir
 
 MOVE = "move"
 COPY = "copy"
@@ -62,6 +63,7 @@ class Move:
     destination: Path
     bucket: str
     renamed: bool = False  # True when a name collision forced a suffix.
+    cross_volume: bool = False  # True when the bytes must actually be copied.
 
     def to_dict(self) -> dict:
         return {
@@ -71,6 +73,7 @@ class Move:
             "name": self.source.name,
             "new_name": self.destination.name,
             "renamed": self.renamed,
+            "cross_volume": self.cross_volume,
         }
 
 
@@ -102,6 +105,7 @@ class Plan:
             "skipped": self.skipped,
             "buckets": self.buckets,
             "count": len(self.moves),
+            "cross_volume": sum(1 for m in self.moves if m.cross_volume),
         }
 
 
@@ -153,10 +157,21 @@ def plan_moves(
                 destination=destination,
                 bucket=bucket,
                 renamed=renamed,
+                # The bucket folder rarely exists yet, so compare against the
+                # nearest ancestor that does.
+                cross_volume=not _same_volume(video.path, _existing_ancestor(target_dir)),
             )
         )
 
     return plan
+
+
+def _existing_ancestor(directory: Path) -> Path:
+    """The nearest existing directory at or above ``directory``."""
+    for candidate in (directory, *directory.parents):
+        if candidate.is_dir():
+            return candidate
+    return directory
 
 
 def apply_plan(
@@ -209,18 +224,49 @@ def _execute(move: Move, action: str) -> None:
     # Re-check at the last moment: the plan may have been built minutes ago.
     if move.destination.exists():
         raise OSError(f"destination appeared before the move: {move.destination}")
-    if action == COPY:
-        shutil.copy2(move.source, move.destination)
-    else:
-        # shutil.move handles the cross-filesystem case that os.rename cannot.
-        shutil.move(str(move.source), str(move.destination))
+
+    if action == MOVE and _same_volume(move.source, move.destination.parent):
+        # Same filesystem: an atomic rename, no data copied. On a NAS this is
+        # the difference between instant and an hour.
+        os.replace(move.source, move.destination)
+        return
+
+    # Crossing volumes (or copying) means the bytes are actually transferred,
+    # which can be interrupted. Stage under a temporary name and rename into
+    # place only once the copy is complete, so a partial transfer can never be
+    # mistaken for a finished file.
+    staged = move.destination.with_name(f".{move.destination.name}.partial-{os.getpid()}")
+    try:
+        shutil.copy2(move.source, staged)
+        os.replace(staged, move.destination)
+    except BaseException:
+        # Includes KeyboardInterrupt: a half-written file must not survive.
+        staged.unlink(missing_ok=True)
+        raise
+
+    if action == MOVE:
+        # The copy is safely in place; only now is it safe to drop the source.
+        move.source.unlink()
+
+
+def _same_volume(source: Path, destination_dir: Path) -> bool:
+    """True when both sides live on one filesystem, so rename would work.
+
+    The destination directory is used rather than the destination file, which
+    does not exist yet. A failure to stat either side answers "no", which only
+    costs a slower but still correct transfer.
+    """
+    try:
+        return source.stat().st_dev == destination_dir.stat().st_dev
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
 # Journal / undo
 # ---------------------------------------------------------------------------
 
-JOURNAL_DIR = Path.home() / ".local" / "share" / "video_sorter" / "journals"
+JOURNAL_DIR = data_dir() / "journals"
 
 
 def default_journal_path() -> Path:

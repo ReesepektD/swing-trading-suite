@@ -7,7 +7,7 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🛸</text></svg>">
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body data-token="__TOKEN__">
 <canvas id="starfield" aria-hidden="true"></canvas>
 <div class="nebula nebula--violet" aria-hidden="true"></div>
 <div class="nebula nebula--cyan" aria-hidden="true"></div>
@@ -40,6 +40,7 @@
       probing offline
     </span>
     <span id="root-status" class="chip chip--muted">no sector scanned</span>
+    <button id="logout-btn" class="btn btn--ghost btn--sm" type="button" hidden>Sign out</button>
   </div>
 </header>
 
@@ -210,7 +211,7 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script>window.SORTER_TOKEN = "__TOKEN__";</script>
+<script src="/static/starfield.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

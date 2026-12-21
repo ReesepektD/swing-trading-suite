@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="void">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stellar Sorter — Airlock</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🛸</text></svg>">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/login.css">
+</head>
+<body>
+<canvas id="starfield" aria-hidden="true"></canvas>
+<div class="nebula nebula--violet" aria-hidden="true"></div>
+<div class="nebula nebula--cyan" aria-hidden="true"></div>
+
+<main class="airlock">
+  <div class="airlock__brand">
+    <div class="airlock__orb" aria-hidden="true"></div>
+    <strong>Stellar Sorter</strong>
+    <em>airlock</em>
+  </div>
+
+  <p id="error" class="airlock__error" role="alert" hidden></p>
+
+  <form id="login-form" autocomplete="on">
+    <label class="field">
+      <span class="field__label">Username</span>
+      <input id="username" name="username" type="text" autocomplete="username"
+             spellcheck="false" required autofocus>
+    </label>
+    <label class="field">
+      <span class="field__label">Password</span>
+      <input id="password" name="password" type="password"
+             autocomplete="current-password" required>
+    </label>
+    <button id="submit" class="btn btn--primary btn--block" type="submit">
+      <span class="btn__glyph" aria-hidden="true">◎</span> Open airlock
+    </button>
+  </form>
+
+  <p id="insecure" class="hint airlock__note" hidden>
+    This connection is not encrypted — your password crosses the network in the
+    clear. Fine on a trusted LAN; use <code>--tls-cert</code> otherwise.
+  </p>
+</main>
+
+<script src="/static/starfield.js"></script>
+<script src="/static/login.js"></script>
+</body>
+</html>

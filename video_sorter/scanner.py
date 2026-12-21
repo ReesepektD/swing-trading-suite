@@ -16,14 +16,29 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from .metadata import VIDEO_EXTENSIONS, VideoFile, probe
+from .paths import cache_dir
 
 DEFAULT_WORKERS = 8
-DEFAULT_CACHE_PATH = Path.home() / ".cache" / "video_sorter" / "probe_cache.json"
+DEFAULT_CACHE_PATH = cache_dir() / "probe_cache.json"
 
 # Directories that never hold a user's video library but are expensive to walk.
 SKIP_DIRECTORIES = frozenset({
+    # Development noise.
     ".git", ".svn", ".hg", "node_modules", "__pycache__", ".venv", "venv",
-    ".Trash", "$RECYCLE.BIN", "System Volume Information",
+    # Desktop operating systems.
+    ".Trash", "$RECYCLE.BIN", "System Volume Information", ".TemporaryItems",
+    ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100",
+    # NAS vendor metadata. These matter more than they look: a Synology
+    # @eaDir holds generated video previews, so a scan that walks into one
+    # finds .mp4 files that are not library content and would otherwise be
+    # sorted into the destination alongside the real thing. The same goes for
+    # recycle bins, which hold real videos the user already deleted.
+    "@eaDir", "@tmp", "@sharebin", "#recycle", "#snapshot",   # Synology
+    "@Recycle", ".@__thumb", ".@__qini",                      # QNAP
+    ".recycle", ".streams",                                   # Samba / Netatalk
+    "@Transcode", "@Thumbnail", "_@TRASH", "@Recently-Snapshot",
+    ".zfs",                                                   # ZFS snapshots
+    "lost+found",
 })
 
 _CACHED_FIELDS = ("duration", "width", "height", "codec", "bitrate")
@@ -89,22 +104,28 @@ def iter_video_files(
     recursive: bool = True,
     extensions: Iterable[str] | None = None,
     follow_symlinks: bool = False,
+    skip_directories: Iterable[str] | None = None,
 ) -> Iterator[Path]:
     """Yield paths of video files under ``root``.
 
     ``extensions`` entries may be given with or without a leading dot.
+    ``skip_directories`` adds to :data:`SKIP_DIRECTORIES` rather than replacing
+    it, for NAS firmware whose metadata folders are not in the built-in list.
     """
     root = Path(root).expanduser()
     if not root.is_dir():
         raise NotADirectoryError(f"Not a directory: {root}")
 
     allowed = _normalise_extensions(extensions)
+    skipped = SKIP_DIRECTORIES | {
+        d.strip() for d in (skip_directories or ()) if d and d.strip()
+    }
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
         # Prune in place so os.walk never descends into them.
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in SKIP_DIRECTORIES and not d.startswith(".")
+            if d not in skipped and not d.startswith(".")
         ]
         if not recursive:
             dirnames[:] = []
@@ -122,6 +143,7 @@ def scan(
     recursive: bool = True,
     extensions: Iterable[str] | None = None,
     follow_symlinks: bool = False,
+    skip_directories: Iterable[str] | None = None,
     do_probe: bool = True,
     workers: int = DEFAULT_WORKERS,
     cache: ProbeCache | None = None,
@@ -141,6 +163,7 @@ def scan(
         recursive=recursive,
         extensions=extensions,
         follow_symlinks=follow_symlinks,
+        skip_directories=skip_directories,
     ):
         try:
             video = VideoFile.from_path(path)

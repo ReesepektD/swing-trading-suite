@@ -10,16 +10,19 @@ Command line for the sorter — the same engine the web UI drives.
 from __future__ import annotations
 
 import argparse
+import getpass
+import os
 import sys
 from pathlib import Path
 
+from .auth import DEFAULT_AUTH_PATH, Credentials, CredentialsMissing, hash_password
 from .metadata import ffprobe_path, human_duration, human_size
 from .organizer import (
     ACTIONS, COPY, DEFAULT_RULE, MOVE, RULES, apply_plan, list_journals,
     plan_moves, undo,
 )
 from .scanner import DEFAULT_WORKERS, ProbeCache, scan
-from .server import DEFAULT_PORT, serve
+from .server import DEFAULT_PORT, is_loopback, serve
 from .sorter import DEFAULT_SORT, SORT_KEYS, filter_files, sort_files, summarise
 
 
@@ -42,6 +45,16 @@ def build_parser() -> argparse.ArgumentParser:
     serve_cmd.add_argument("--port", type=int, default=DEFAULT_PORT)
     serve_cmd.add_argument("--no-browser", action="store_true", help="do not open a browser")
     serve_cmd.add_argument("--no-cache", action="store_true", help="ignore the ffprobe cache")
+    serve_cmd.add_argument("--cache-file", default=None, metavar="FILE",
+                           help="where to keep the ffprobe cache (put this on a data volume)")
+    serve_cmd.add_argument("--auth-file", default=None, metavar="FILE",
+                           help=f"credentials file (default: {DEFAULT_AUTH_PATH})")
+    serve_cmd.add_argument("--no-auth", action="store_true",
+                           help="serve without a login — refused unless bound to loopback")
+    serve_cmd.add_argument("--tls-cert", default=None, metavar="FILE", help="PEM certificate")
+    serve_cmd.add_argument("--tls-key", default=None, metavar="FILE", help="PEM private key")
+    serve_cmd.add_argument("--skip-dir", action="append", default=None, metavar="NAME",
+                           help="extra directory name to skip, e.g. @eaDir (repeatable)")
 
     # -- list -------------------------------------------------------------
     list_cmd = subparsers.add_parser("list", help="list video files, sorted")
@@ -61,6 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
     sort_cmd.add_argument("--apply", action="store_true",
                           help="actually perform the moves (default is a dry run)")
     sort_cmd.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+
+    # -- passwd -----------------------------------------------------------
+    passwd_cmd = subparsers.add_parser("passwd", help="set the web UI login")
+    passwd_cmd.add_argument("--user", default=None, help="username (prompted if omitted)")
+    passwd_cmd.add_argument("--auth-file", default=None, metavar="FILE",
+                            help=f"where to write it (default: {DEFAULT_AUTH_PATH})")
+    passwd_cmd.add_argument("--print-hash", action="store_true",
+                            help="print the hash for VIDEO_SORTER_PASSWORD_HASH instead of saving")
 
     # -- undo -------------------------------------------------------------
     undo_cmd = subparsers.add_parser("undo", help="reverse a previous sort")
@@ -83,6 +104,8 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel probes")
     parser.add_argument("--ext", action="append", default=None, metavar="EXT",
                         help="limit to this extension (repeatable)")
+    parser.add_argument("--skip-dir", action="append", default=None, metavar="NAME",
+                        help="extra directory name to skip, e.g. @eaDir (repeatable)")
     parser.add_argument("--match", default=None, metavar="TEXT", help="only paths containing TEXT")
     parser.add_argument("--min-size", type=float, default=None, metavar="MB")
     parser.add_argument("--min-duration", type=float, default=None, metavar="MINUTES")
@@ -100,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_sort(args)
     if args.command == "undo":
         return _cmd_undo(args)
+    if args.command == "passwd":
+        return _cmd_passwd(args)
     return 1
 
 
@@ -120,15 +145,66 @@ def _cmd_serve(args) -> int:
         print(f"error: not a directory: {root}", file=sys.stderr)
         return 2
 
-    serve(
-        root,
-        start_path=start,
-        host=args.host,
-        port=args.port,
-        open_browser=not args.no_browser,
-        use_cache=not args.no_cache,
-    )
+    try:
+        credentials = _resolve_credentials(args)
+    except CredentialsMissing as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        print("\nSet a login first:\n    python3 -m video_sorter passwd", file=sys.stderr)
+        return 2
+
+    try:
+        serve(
+            root,
+            start_path=start,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+            use_cache=not args.no_cache,
+            credentials=credentials,
+            allow_no_auth=args.no_auth,
+            cache_path=args.cache_file,
+            skip_directories=tuple(args.skip_dir or ()),
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot listen on {args.host}:{args.port} — {exc}", file=sys.stderr)
+        return 2
     return 0
+
+
+def _resolve_credentials(args) -> Credentials | None:
+    """Work out which login the server should use, if any.
+
+    --no-auth wins when it is given; otherwise the environment is consulted
+    before the credentials file, so a container can be configured without
+    mounting one.
+    """
+    if args.no_auth:
+        return None
+
+    from_env = Credentials.from_env()
+    if from_env is not None:
+        if os.environ.get("VIDEO_SORTER_PASSWORD"):
+            print(
+                "  note: VIDEO_SORTER_PASSWORD holds a plaintext password. Prefer\n"
+                "        VIDEO_SORTER_PASSWORD_HASH — see `video_sorter passwd --print-hash`.",
+                file=sys.stderr,
+            )
+        return from_env
+
+    path = Path(args.auth_file).expanduser() if args.auth_file else DEFAULT_AUTH_PATH
+    try:
+        return Credentials.from_file(path)
+    except CredentialsMissing:
+        # No login configured. That is fine on loopback, where serve() will
+        # allow it; anywhere else serve() refuses and says so.
+        if is_loopback(args.host):
+            return None
+        raise
 
 
 def _cmd_list(args) -> int:
@@ -249,6 +325,37 @@ def _cmd_undo(args) -> int:
     return 0
 
 
+def _cmd_passwd(args) -> int:
+    username = args.user or input("Username: ").strip()
+    if not username:
+        print("error: username must not be empty", file=sys.stderr)
+        return 2
+
+    # getpass keeps the password off the screen and out of shell history.
+    password = getpass.getpass("Password: ")
+    if not password:
+        print("error: password must not be empty", file=sys.stderr)
+        return 2
+    if password != getpass.getpass("Repeat password: "):
+        print("error: passwords did not match", file=sys.stderr)
+        return 2
+    if len(password) < 8:
+        print("  note: that password is under 8 characters.", file=sys.stderr)
+
+    password_hash = hash_password(password)
+
+    if args.print_hash:
+        print(f"\nVIDEO_SORTER_USERNAME={username}")
+        print(f"VIDEO_SORTER_PASSWORD_HASH={password_hash}")
+        return 0
+
+    path = Path(args.auth_file).expanduser() if args.auth_file else DEFAULT_AUTH_PATH
+    written = Credentials(username=username, password_hash=password_hash).save(path)
+    print(f"\n  Saved to {written} (mode 600).")
+    print(f"  Start the UI with:  python3 -m video_sorter serve <dir> --host 0.0.0.0")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Progress reporting
 #
@@ -302,6 +409,7 @@ def _scan_and_filter(args) -> list:
             do_probe=do_probe,
             workers=args.workers,
             cache=None if args.no_cache else ProbeCache(),
+            skip_directories=args.skip_dir,
             on_progress=progress if show_progress else None,
         )
     except (NotADirectoryError, OSError) as exc:
