@@ -1,0 +1,34 @@
+/* Airlock — the sign-in page. Shares every token with app.css. */
+
+body { display: grid; place-items: center; overflow: auto; }
+.airlock {
+  position: relative; z-index: 2;
+  width: min(380px, calc(100vw - 32px)); padding: 30px 28px;
+  border: 1px solid var(--edge); border-radius: var(--radius);
+  background: rgba(12, 16, 36, 0.86); backdrop-filter: blur(18px);
+  box-shadow: 0 24px 60px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.05);
+  animation: warp .3s cubic-bezier(.2,.9,.3,1.2);
+}
+.airlock__brand { display: flex; flex-direction: column; align-items: center; gap: 4px; margin-bottom: 26px; }
+.airlock__brand strong {
+  font-size: 17px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase;
+  background: linear-gradient(95deg, var(--ion), var(--plasma) 55%, var(--nova));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.airlock__brand em {
+  font-style: normal; font-size: 10px; letter-spacing: .26em;
+  text-transform: uppercase; color: var(--star-faint);
+}
+.airlock__orb {
+  width: 54px; height: 54px; border-radius: 50%; margin-bottom: 10px;
+  background: radial-gradient(circle at 34% 30%, rgba(167,139,250,.85), rgba(34,211,238,.2) 55%, transparent 72%);
+  box-shadow: 0 0 40px rgba(167,139,250,.5);
+  animation: pulse 4.2s ease-in-out infinite;
+}
+.airlock__error {
+  margin: 0 0 14px; padding: 9px 12px; border-radius: var(--radius-sm);
+  font-size: 12px; color: #fecdd3;
+  border: 1px solid rgba(244,114,182,.45); background: rgba(244,114,182,.12);
+}
+.airlock__error[hidden] { display: none; }
+.airlock__note { margin-top: 18px; text-align: center; }
