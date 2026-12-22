@@ -70,11 +70,23 @@
   function setBusy(busy) {
     state.busy = busy;
     $("#scan-btn").disabled = busy;
-    $("#plan-btn").disabled = busy || state.selected.size === 0;
+    $("#plan-btn").disabled = busy || selectedVisible().length === 0;
     document.body.style.cursor = busy ? "progress" : "";
   }
 
   /* ── Formatting ────────────────────────────────────────────────────── */
+
+  // "copy" + "d" is not a word; spell the forms out.
+  const VERBS = {
+    move: { past: "moved", plural: "moves" },
+    copy: { past: "copied", plural: "copies" },
+  };
+  const verb = (action) => VERBS[action] || { past: `${action}d`, plural: `${action}s` };
+  const filesLabel = (count) => `${count} file${count === 1 ? "" : "s"}`;
+
+  // Only files that are both ticked and currently visible are ever planned,
+  // so that — not everything ever ticked — is the honest "selected" count.
+  const selectedVisible = () => state.view.filter((f) => state.selected.has(f.path));
 
   const humanSize = (bytes) => {
     if (!bytes) return "0 B";
@@ -154,7 +166,7 @@
     renderGrid();
     renderStats();
     renderSortIndicators();
-    $("#plan-btn").disabled = state.busy || state.selected.size === 0;
+    $("#plan-btn").disabled = state.busy || selectedVisible().length === 0;
   }
 
   function renderGrid() {
@@ -222,7 +234,7 @@
     $("#stat-count").textContent = state.view.length;
     $("#stat-size").textContent = humanSize(totalSize);
     $("#stat-duration").textContent = humanRuntime(totalTime);
-    $("#stat-selected").textContent = state.selected.size;
+    $("#stat-selected").textContent = selectedVisible().length;
 
     const visible = new Set(state.view.map((f) => f.path));
     const allChecked = state.view.length > 0 &&
@@ -317,7 +329,7 @@
 
   function planRequest() {
     return {
-      paths: state.view.filter((f) => state.selected.has(f.path)).map((f) => f.path),
+      paths: selectedVisible().map((f) => f.path),
       destination: $("#dest-path").value.trim(),
       rule: $("#rule-select").value,
       action: document.querySelector('input[name="action"]:checked').value,
@@ -334,7 +346,8 @@
       const plan = await post("/api/plan", request);
       state.plan = plan;
       showPlan(plan);
-      log(`plan ready — ${plan.count} ${plan.action}s into ${Object.keys(plan.buckets).length} folders`);
+      const folders = Object.keys(plan.buckets).length;
+      log(`plan ready — ${plan.count} ${verb(plan.action).plural} into ${folders} folder${folders === 1 ? "" : "s"}`);
     } catch (error) {
       log(error.message, "error");
       toast(error.message, "error");
@@ -346,7 +359,7 @@
   function showPlan(plan) {
     const byPath = new Map(state.files.map((f) => [f.path, f]));
     $("#plan-summary").textContent =
-      `${plan.count} file${plan.count === 1 ? "" : "s"} will be ${plan.action}d into ${plan.destination_root} — ${plan.rule_label.toLowerCase()}.`;
+      `${filesLabel(plan.count)} will be ${verb(plan.action).past} into ${plan.destination_root} — ${plan.rule_label.toLowerCase()}.`;
 
     const buckets = $("#plan-buckets");
     buckets.textContent = "";
@@ -376,7 +389,9 @@
       const arrow = document.createElement("span");
       arrow.className = "arrow";
       arrow.textContent = "→ ";
-      to.append(arrow, document.createTextNode(`${move.bucket}/${move.new_name}`));
+      // A flat sort has no bucket folder; show the bare name, not "//name".
+      const shown = move.bucket === "/" ? move.new_name : `${move.bucket}/${move.new_name}`;
+      to.append(arrow, document.createTextNode(shown));
       if (move.renamed) to.title = "Renamed to avoid overwriting an existing file";
       row.append(from, to);
       body.append(row);
@@ -419,13 +434,13 @@
       const result = await post("/api/apply", request);
       closeModal("#plan-modal");
       const moved = result.succeeded.length;
-      log(`${moved} file${moved === 1 ? "" : "s"} ${result.action}d`, "ok");
+      log(`${filesLabel(moved)} ${verb(result.action).past}`, "ok");
       if (result.failed.length) {
         log(`${result.failed.length} failed`, "error");
         result.failed.slice(0, 5).forEach((f) => log(`${f.name}: ${f.error}`, "error"));
       }
       if (result.journal) log(`journal: ${result.journal}`);
-      toast(`${moved} file${moved === 1 ? "" : "s"} ${result.action}d`, "ok");
+      toast(`${filesLabel(moved)} ${verb(result.action).past}`, "ok");
       state.plan = null;
       await scan();  // Re-scan: paths just changed underneath us.
     } catch (error) {
@@ -533,7 +548,7 @@
       row.classList.toggle("is-selected", state.selected.has(path));
       row.querySelector('input[type="checkbox"]').checked = state.selected.has(path);
       renderStats();
-      $("#plan-btn").disabled = state.busy || state.selected.size === 0;
+      $("#plan-btn").disabled = state.busy || selectedVisible().length === 0;
     });
 
     $("#head-check").addEventListener("change", (event) => {

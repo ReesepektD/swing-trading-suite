@@ -204,6 +204,9 @@ def apply_plan(
     total = len(plan.moves)
     for index, move in enumerate(plan.moves, start=1):
         try:
+            # Journalled before the move, so undo can later remove exactly the
+            # folders this run made — and no folder it merely found empty.
+            journal.record_dirs(_make_dirs(move.destination.parent))
             _execute(move, plan.action)
         except OSError as exc:
             results["failed"].append({**move.to_dict(), "error": str(exc)})
@@ -220,33 +223,71 @@ def apply_plan(
 
 
 def _execute(move: Move, action: str) -> None:
-    move.destination.parent.mkdir(parents=True, exist_ok=True)
-    # Re-check at the last moment: the plan may have been built minutes ago.
-    if move.destination.exists():
-        raise OSError(f"destination appeared before the move: {move.destination}")
+    _make_dirs(move.destination.parent)
+    _transfer(move.source, move.destination, keep_source=(action == COPY))
 
-    if action == MOVE and _same_volume(move.source, move.destination.parent):
-        # Same filesystem: an atomic rename, no data copied. On a NAS this is
-        # the difference between instant and an hour.
-        os.replace(move.source, move.destination)
+
+def _make_dirs(directory: Path) -> list[Path]:
+    """Create ``directory`` and any missing parents; return the ones created."""
+    missing = []
+    for candidate in (directory, *directory.parents):
+        if candidate.exists():
+            break
+        missing.append(candidate)
+    directory.mkdir(parents=True, exist_ok=True)
+    return list(reversed(missing))  # Shallowest first.
+
+
+def _transfer(source: Path, destination: Path, *, keep_source: bool) -> None:
+    """Move or copy ``source`` to ``destination`` without ever overwriting.
+
+    Used for both sorting and undo, so the two obey the same rules.
+    """
+    if not keep_source and _same_volume(source, destination.parent):
+        # Same filesystem: no data is copied. On a NAS this is the difference
+        # between instant and an hour.
+        _place(source, destination)
         return
 
     # Crossing volumes (or copying) means the bytes are actually transferred,
-    # which can be interrupted. Stage under a temporary name and rename into
+    # which can be interrupted. Stage under a temporary name and move into
     # place only once the copy is complete, so a partial transfer can never be
     # mistaken for a finished file.
-    staged = move.destination.with_name(f".{move.destination.name}.partial-{os.getpid()}")
+    staged = destination.with_name(f".{destination.name}.partial-{os.getpid()}")
     try:
-        shutil.copy2(move.source, staged)
-        os.replace(staged, move.destination)
+        shutil.copy2(source, staged)
+        _place(staged, destination)
     except BaseException:
         # Includes KeyboardInterrupt: a half-written file must not survive.
         staged.unlink(missing_ok=True)
         raise
 
-    if action == MOVE:
+    if not keep_source:
         # The copy is safely in place; only now is it safe to drop the source.
-        move.source.unlink()
+        source.unlink()
+
+
+def _place(source: Path, destination: Path) -> None:
+    """Give ``source`` the name ``destination``, refusing if that name is taken.
+
+    Checking that the destination is free and then renaming leaves a window in
+    which another process — an SMB client, a download finishing — can create
+    the file, and rename would then silently replace it. A hard link has no
+    such window: it fails if the name exists, atomically. The link is made to
+    the directory entry itself, so a symlinked video moves as a symlink.
+    """
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except FileExistsError:
+        raise FileExistsError(f"destination already exists: {destination}") from None
+    except (OSError, NotImplementedError):
+        # No hard links here (exFAT, some SMB and FUSE mounts). Fall back to
+        # check-then-rename, which is the best such a filesystem allows.
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"destination already exists: {destination}") from None
+        os.replace(source, destination)
+        return
+    os.unlink(source)
 
 
 def _same_volume(source: Path, destination_dir: Path) -> bool:
@@ -270,8 +311,19 @@ JOURNAL_DIR = data_dir() / "journals"
 
 
 def default_journal_path() -> Path:
+    """A journal path no earlier run is using.
+
+    Two sorts inside one second would otherwise share a name, and the second
+    would overwrite the first run's journal — and with it the ability to undo
+    that run.
+    """
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return JOURNAL_DIR / f"sort-{stamp}.json"
+    candidate = JOURNAL_DIR / f"sort-{stamp}.json"
+    counter = 2
+    while candidate.exists():
+        candidate = JOURNAL_DIR / f"sort-{stamp}-{counter}.json"
+        counter += 1
+    return candidate
 
 
 class Journal:
@@ -287,8 +339,15 @@ class Journal:
             "action": plan.action,
             "rule": plan.rule,
             "destination_root": str(plan.destination_root),
+            "created_dirs": [],
             "entries": [],
         }
+        self._flush()
+
+    def record_dirs(self, directories: Sequence[Path]) -> None:
+        if not directories:
+            return
+        self._payload["created_dirs"].extend(str(d) for d in directories)
         self._flush()
 
     def record(self, move: Move, action: str) -> None:
@@ -306,11 +365,31 @@ class Journal:
         self.path.write_text(json.dumps(self._payload, indent=2))
 
 
-def list_journals(directory: Path | str = JOURNAL_DIR) -> list[Path]:
-    directory = Path(directory)
+def list_journals(
+    directory: Path | str | None = None, *, include_undone: bool = True
+) -> list[Path]:
+    """Journals, most recent first.
+
+    With ``include_undone=False`` runs that were already fully undone are left
+    out, so "undo the latest" walks back one sort at a time instead of
+    retrying the same journal forever.
+    """
+    directory = Path(directory) if directory is not None else JOURNAL_DIR
     if not directory.is_dir():
         return []
-    return sorted(directory.glob("sort-*.json"), reverse=True)
+    journals = sorted(
+        directory.glob("sort-*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    if include_undone:
+        return journals
+    return [j for j in journals if not is_undone(j)]
+
+
+def is_undone(journal_path: Path | str) -> bool:
+    try:
+        return bool(json.loads(Path(journal_path).read_text()).get("undone"))
+    except (OSError, json.JSONDecodeError):
+        return False
 
 
 def undo(journal_path: Path | str, *, dry_run: bool = True) -> dict:
@@ -349,40 +428,62 @@ def undo(journal_path: Path | str, *, dry_run: bool = True) -> dict:
             continue
         try:
             source.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(destination), str(source))
+            # The same no-overwrite transfer a sort uses, in reverse.
+            _transfer(destination, source, keep_source=False)
         except OSError as exc:
             results["failed"].append({"path": str(destination), "error": str(exc)})
         else:
             results["restored"].append({"from": str(destination), "to": str(source)})
 
-    if not dry_run and results["restored"]:
-        results["removed_dirs"] = _prune_empty_dirs(payload.get("destination_root"))
+    if not dry_run:
+        if results["restored"]:
+            results["removed_dirs"] = _prune_created_dirs(payload)
+        if not results["failed"]:
+            _mark_undone(journal_path, payload)
 
     return results
 
 
-def _prune_empty_dirs(destination_root: str | None) -> list[str]:
-    """Remove the bucket folders a sort created, once they are empty again.
+def _prune_created_dirs(payload: dict) -> list[str]:
+    """Remove the folders that sort created, once they are empty again.
 
-    Only ever calls rmdir, which refuses a non-empty directory — so a folder
-    holding anything at all, including files this tool never touched, stays.
+    Only folders the journal says the run created are considered — never one
+    it merely found, however empty: sorting a library in place must not cost
+    the user an empty folder of their own. And only rmdir is ever called,
+    which refuses a directory that holds anything at all.
     """
-    if not destination_root:
-        return []
-    root = Path(destination_root)
-    if not root.is_dir():
-        return []
+    created = payload.get("created_dirs")
+    if created is None:
+        # A journal from before created folders were recorded. Fall back to
+        # the bucket folders that held this run's files, strictly below the
+        # destination root, and leave the root itself alone.
+        root = Path(payload.get("destination_root") or "/nonexistent")
+        candidates = {
+            parent
+            for entry in payload.get("entries", [])
+            for parent in Path(entry["destination"]).parents
+            if root in parent.parents
+        }
+    else:
+        candidates = {Path(d) for d in created}
 
     removed = []
-    # Bottom-up, so a nested bucket like 2024/2024-03 collapses fully.
-    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
-        directory = Path(dirpath)
+    # Deepest first, so a nested bucket like 2024/2024-03 collapses fully.
+    for directory in sorted(candidates, key=lambda d: len(d.parts), reverse=True):
         try:
             directory.rmdir()
         except OSError:
-            continue  # Not empty, or not ours to remove.
+            continue  # Not empty, already gone, or not ours to remove.
         removed.append(str(directory))
     return removed
+
+
+def _mark_undone(journal_path: Path, payload: dict) -> None:
+    payload["undone"] = dt.datetime.now().isoformat(timespec="seconds")
+    try:
+        journal_path.write_text(json.dumps(payload, indent=2))
+    except OSError:
+        pass  # A read-only journal still undid correctly; it just stays listed.
 
 
 # ---------------------------------------------------------------------------

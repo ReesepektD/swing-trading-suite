@@ -18,8 +18,8 @@ from pathlib import Path
 from .auth import DEFAULT_AUTH_PATH, Credentials, CredentialsMissing, hash_password
 from .metadata import ffprobe_path, human_duration, human_size
 from .organizer import (
-    ACTIONS, COPY, DEFAULT_RULE, MOVE, RULES, apply_plan, list_journals,
-    plan_moves, undo,
+    ACTIONS, COPY, DEFAULT_RULE, MOVE, RULES, apply_plan, is_undone,
+    list_journals, plan_moves, undo,
 )
 from .scanner import DEFAULT_WORKERS, ProbeCache, scan
 from .server import DEFAULT_PORT, is_loopback, serve
@@ -149,7 +149,14 @@ def _cmd_serve(args) -> int:
         credentials = _resolve_credentials(args)
     except CredentialsMissing as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("\nSet a login first:\n    python3 -m video_sorter passwd", file=sys.stderr)
+        print(
+            "\nA login is required to listen on the network. Set one with:\n"
+            "    python3 -m video_sorter passwd\n"
+            "or, in a container, put the two lines printed by\n"
+            "    docker compose run --rm sorter passwd --print-hash\n"
+            "into .env.",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -163,7 +170,7 @@ def _cmd_serve(args) -> int:
             credentials=credentials,
             allow_no_auth=args.no_auth,
             cache_path=args.cache_file,
-            skip_directories=tuple(args.skip_dir or ()),
+            skip_directories=_skip_directories(args),
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
         )
@@ -174,6 +181,17 @@ def _cmd_serve(args) -> int:
         print(f"error: cannot listen on {args.host}:{args.port} — {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _skip_directories(args) -> tuple[str, ...]:
+    """--skip-dir flags plus VIDEO_SORTER_SKIP_DIRS (comma-separated).
+
+    The environment variable exists so a container can be told about a NAS's
+    metadata folders from .env, without editing its command line.
+    """
+    from_env = os.environ.get("VIDEO_SORTER_SKIP_DIRS", "").split(",")
+    names = [*(args.skip_dir or ()), *from_env]
+    return tuple(dict.fromkeys(n.strip() for n in names if n.strip()))
 
 
 def _resolve_credentials(args) -> Credentials | None:
@@ -258,7 +276,8 @@ def _cmd_sort(args) -> int:
     if not args.apply:
         print("\n  Dry run — nothing was moved. Re-run with --apply to commit.\n")
         for move in plan.moves[:12]:
-            print(f"    {move.source.name}  →  {move.bucket}/{move.destination.name}")
+            shown = f"{move.bucket}/{move.destination.name}" if move.bucket else move.destination.name
+            print(f"    {move.source.name}  →  {shown}")
         if len(plan.moves) > 12:
             print(f"    … and {len(plan.moves) - 12} more")
         return 0
@@ -275,9 +294,17 @@ def _cmd_sort(args) -> int:
     def progress(index: int, _total: int, move) -> None:
         _status(f"  [{index}/{total}] {move.source.name[:52]:<52}")
 
-    results = apply_plan(plan, dry_run=False, on_progress=progress if _interactive() else None)
-    _clear_status()
-    print(f"  {len(results['succeeded'])}/{total} files {action}d.")
+    try:
+        results = apply_plan(plan, dry_run=False, on_progress=progress if _interactive() else None)
+    except OSError as exc:
+        # The undo journal could not be opened. Nothing has been moved: a sort
+        # that cannot be recorded is not started.
+        print(f"error: cannot write the undo journal — nothing was moved ({exc})", file=sys.stderr)
+        return 2
+    finally:
+        _clear_status()
+    done = "copied" if action == COPY else "moved"
+    print(f"  {len(results['succeeded'])}/{total} files {done}.")
     for failure in results["failed"]:
         print(f"    failed: {failure['name']} — {failure['error']}", file=sys.stderr)
     if results["journal"]:
@@ -287,18 +314,21 @@ def _cmd_sort(args) -> int:
 
 
 def _cmd_undo(args) -> int:
-    journals = list_journals()
     if args.list_journals:
+        journals = list_journals()
         if not journals:
             print("No journals recorded yet.")
             return 0
         for journal in journals:
-            print(journal)
+            print(f"{journal}{'   (undone)' if is_undone(journal) else ''}")
         return 0
 
     if args.latest:
+        # Skip runs already undone, so repeating --latest walks back one sort
+        # at a time instead of retrying the same journal.
+        journals = list_journals(include_undone=False)
         if not journals:
-            print("No journals to undo.", file=sys.stderr)
+            print("Nothing left to undo.", file=sys.stderr)
             return 1
         journal_path = journals[0]
     else:
@@ -409,7 +439,7 @@ def _scan_and_filter(args) -> list:
             do_probe=do_probe,
             workers=args.workers,
             cache=None if args.no_cache else ProbeCache(),
-            skip_directories=args.skip_dir,
+            skip_directories=_skip_directories(args),
             on_progress=progress if show_progress else None,
         )
     except (NotADirectoryError, OSError) as exc:

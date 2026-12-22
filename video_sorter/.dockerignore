@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 config/
 .env
+.env.example
+Dockerfile
+docker-compose.yml
+.dockerignore

@@ -100,6 +100,17 @@ class TestCredentials(unittest.TestCase):
         self.assertFalse(self.credentials.check("kory", "wrong"))
         self.assertFalse(self.credentials.check("", ""))
 
+    def test_non_ascii_input_is_rejected_not_crashed(self):
+        # Regression: hmac.compare_digest raises on non-ASCII str, so typing
+        # an accented character into the login form crashed the request.
+        self.assertFalse(self.credentials.check("José", "orbital"))
+        self.assertFalse(self.credentials.check("kory", "pässwörd"))
+
+    def test_a_non_ascii_username_and_password_can_log_in(self):
+        credentials = auth.Credentials("José", auth.hash_password("contraseña ✦"))
+        self.assertTrue(credentials.check("José", "contraseña ✦"))
+        self.assertFalse(credentials.check("Jose", "contraseña ✦"))
+
     def test_saved_credentials_round_trip(self):
         path = self.credentials.save(self.tmp / "auth.json")
         loaded = auth.Credentials.from_file(path)
@@ -171,6 +182,10 @@ class TestSessions(unittest.TestCase):
         self.assertFalse(self.store.validate_csrf(first, other_csrf))
         self.assertFalse(self.store.validate_csrf(first, None))
 
+    def test_a_non_ascii_csrf_token_is_refused_not_crashed(self):
+        session_id, _ = self.store.create("kory")
+        self.assertFalse(self.store.validate_csrf(session_id, "tökén"))
+
     def test_revoking_ends_the_session(self):
         session_id, _ = self.store.create("kory")
         self.store.revoke(session_id)
@@ -213,6 +228,12 @@ class TestThrottle(unittest.TestCase):
         throttle.record_success("10.0.0.5")
         throttle.record_failure("10.0.0.5")
         self.assertEqual(throttle.locked_for("10.0.0.5"), 0.0)
+
+    def test_clients_with_no_recent_failures_are_forgotten(self):
+        throttle = auth.LoginThrottle(max_failures=3, lockout=60)
+        for index in range(50):
+            throttle.locked_for(f"10.0.0.{index}")
+        self.assertEqual(throttle._failures, {})
 
     def test_failures_age_out_of_the_window(self):
         throttle = auth.LoginThrottle(max_failures=2, lockout=0.05)

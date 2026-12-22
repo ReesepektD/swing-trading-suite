@@ -101,6 +101,33 @@ class TestMetadata(TempDirCase):
         })
         self.assertEqual((item.width, item.height), (1080, 1920))
 
+    def test_embedded_cover_art_is_not_mistaken_for_the_video(self):
+        # ffprobe lists album art as a video stream with attached_pic set.
+        item = video(make_file(self.tmp, "album-track.mp4"))
+        metadata.apply_probe_payload(item, {
+            "format": {"duration": "200"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 600,
+                 "disposition": {"attached_pic": 1}},
+                {"codec_type": "audio", "codec_name": "aac"},
+            ],
+        })
+        self.assertIsNone(item.width)
+        self.assertEqual(item.resolution_label, metadata.UNKNOWN)
+
+    def test_cover_art_does_not_hide_the_real_video_stream(self):
+        item = video(make_file(self.tmp, "film.mkv"))
+        metadata.apply_probe_payload(item, {
+            "format": {"duration": "5400"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "png", "width": 400, "height": 600,
+                 "disposition": {"attached_pic": 1}},
+                {"codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+                 "disposition": {"attached_pic": 0}},
+            ],
+        })
+        self.assertEqual((item.width, item.height, item.codec), (3840, 2160, "hevc"))
+
     def test_unmeasurable_duration_stays_none(self):
         item = video(make_file(self.tmp, "stream.ts"))
         metadata.apply_probe_payload(item, {
@@ -202,6 +229,22 @@ class TestScanner(TempDirCase):
         (self.tmp / "cache.json").write_text("{not json")
         cache = scanner.ProbeCache(self.tmp / "cache.json")
         self.assertFalse(cache.get(metadata.VideoFile.from_path(self.tmp / "alpha.mp4")))
+
+
+class TestSkipDirectoryOptions(unittest.TestCase):
+    def _resolve(self, flags, env):
+        from video_sorter import cli
+
+        args = unittest.mock.Mock(skip_dir=flags)
+        with unittest.mock.patch.dict(os.environ, env, clear=False):
+            return cli._skip_directories(args)
+
+    def test_flags_and_environment_are_combined_without_duplicates(self):
+        resolved = self._resolve(["@a", "@b"], {"VIDEO_SORTER_SKIP_DIRS": "@b, @c ,,"})
+        self.assertEqual(resolved, ("@a", "@b", "@c"))
+
+    def test_nothing_configured_adds_nothing(self):
+        self.assertEqual(self._resolve(None, {"VIDEO_SORTER_SKIP_DIRS": ""}), ())
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +541,123 @@ class TestApplyAndUndo(TempDirCase):
     def test_same_volume_detection_handles_an_unreadable_path(self):
         # Answering "no" only costs a slower but still correct transfer.
         self.assertFalse(organizer._same_volume(self.tmp / "ghost", self.tmp))
+
+    def test_a_file_appearing_mid_move_is_not_overwritten(self):
+        # Regression: the move checked the destination was free and then
+        # renamed, and rename replaces silently. A file created in between —
+        # by an SMB client, say — was destroyed. Placement is now atomic.
+        target = self.dest / "4K" / "a.mp4"
+        real_link = os.link
+
+        def link_after_intruder(source, destination, **kwargs):
+            # The competing file lands at the last possible instant: after
+            # every check the mover makes, immediately before it places.
+            Path(destination).write_bytes(b"someone else's file")
+            return real_link(source, destination, **kwargs)
+
+        move = organizer.Move(self.source / "a.mp4", target, "4K")
+        with unittest.mock.patch.object(organizer.os, "link", link_after_intruder):
+            with self.assertRaises(FileExistsError):
+                organizer._execute(move, organizer.MOVE)
+        self.assertEqual(target.read_bytes(), b"someone else's file")
+        self.assertTrue((self.source / "a.mp4").exists())  # nothing lost
+
+    def test_placement_refuses_an_existing_name_without_hard_links(self):
+        # exFAT and some SMB mounts cannot hard link; the fallback must still
+        # refuse rather than replace.
+        existing = make_file(self.dest, "taken.mp4", size=3)
+        with unittest.mock.patch.object(organizer.os, "link", side_effect=OSError("no links")):
+            with self.assertRaises(FileExistsError):
+                organizer._place(self.source / "a.mp4", existing)
+            organizer._place(self.source / "a.mp4", self.dest / "free.mp4")
+        self.assertEqual(existing.stat().st_size, 3)
+        self.assertTrue((self.dest / "free.mp4").exists())
+        self.assertFalse((self.source / "a.mp4").exists())
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unsupported")
+    def test_a_symlinked_video_moves_as_a_symlink(self):
+        real = make_file(self.tmp, "elsewhere/real.mp4", size=7)
+        link = self.source / "link.mp4"
+        try:
+            link.symlink_to(real)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create symlinks here")
+        organizer._place(link, self.source / "moved.mp4")
+        self.assertTrue((self.source / "moved.mp4").is_symlink())
+        self.assertTrue(real.exists())
+
+    def test_two_sorts_in_one_second_get_separate_journals(self):
+        # Regression: journals were named to the second, so a second sort
+        # overwrote the first one's journal and it could never be undone.
+        with unittest.mock.patch.object(organizer, "JOURNAL_DIR", self.tmp / "journals"):
+            first = organizer.apply_plan(self.plan, dry_run=False)
+            again = organizer.plan_moves(
+                [video(self.dest / "4K" / "a.mp4", width=3840, height=2160)],
+                self.tmp / "second", "extension",
+            )
+            second = organizer.apply_plan(again, dry_run=False)
+            self.assertNotEqual(first["journal"], second["journal"])
+            self.assertEqual(len(organizer.list_journals()), 2)
+
+    def test_undo_latest_walks_back_one_sort_at_a_time(self):
+        with unittest.mock.patch.object(organizer, "JOURNAL_DIR", self.tmp / "journals"):
+            first = organizer.apply_plan(self.plan, dry_run=False)["journal"]
+            again = organizer.plan_moves(
+                [video(self.dest / "4K" / "a.mp4", width=3840, height=2160)],
+                self.tmp / "second", "extension",
+            )
+            second = organizer.apply_plan(again, dry_run=False)["journal"]
+
+            pending = organizer.list_journals(include_undone=False)
+            self.assertEqual(str(pending[0]), second)
+            organizer.undo(pending[0], dry_run=False)
+
+            pending = organizer.list_journals(include_undone=False)
+            self.assertEqual([str(j) for j in pending], [first])
+            organizer.undo(pending[0], dry_run=False)
+
+            self.assertEqual(organizer.list_journals(include_undone=False), [])
+            self.assertEqual(len(organizer.list_journals()), 2)  # history kept
+        self.assertTrue((self.source / "a.mp4").exists())
+        self.assertTrue((self.source / "b.mp4").exists())
+
+    def test_a_dry_run_or_failed_undo_is_not_marked_as_done(self):
+        organizer.apply_plan(self.plan, dry_run=False, journal_path=self.journal)
+        organizer.undo(self.journal, dry_run=True)
+        self.assertFalse(organizer.is_undone(self.journal))
+        make_file(self.source, "a.mp4", size=1)  # blocks restoring a.mp4
+        organizer.undo(self.journal, dry_run=False)
+        self.assertFalse(organizer.is_undone(self.journal))
+
+    def test_undo_leaves_the_users_own_empty_folders_alone(self):
+        # Regression: undo removed every empty folder under the destination,
+        # so sorting a library in place and undoing it deleted empty folders
+        # the user had made themselves.
+        library = self.tmp / "library"
+        mine = library / "my empty project"
+        mine.mkdir(parents=True)
+        clip = video(make_file(library, "incoming/clip.mp4"))
+        plan = organizer.plan_moves([clip], library, "extension")
+        organizer.apply_plan(plan, dry_run=False, journal_path=self.journal)
+        self.assertTrue((library / "MP4" / "clip.mp4").exists())
+
+        results = organizer.undo(self.journal, dry_run=False)
+        self.assertTrue(mine.is_dir())
+        self.assertTrue(library.is_dir())
+        self.assertFalse((library / "MP4").exists())  # the one it did create
+        self.assertEqual(results["removed_dirs"], [str(library / "MP4")])
+
+    def test_an_older_journal_without_created_folders_prunes_conservatively(self):
+        organizer.apply_plan(self.plan, dry_run=False, journal_path=self.journal)
+        payload = json.loads(self.journal.read_text())
+        del payload["created_dirs"]
+        self.journal.write_text(json.dumps(payload))
+        (self.dest / "unrelated-empty").mkdir()
+
+        organizer.undo(self.journal, dry_run=False)
+        self.assertFalse((self.dest / "4K").exists())
+        self.assertTrue((self.dest / "unrelated-empty").is_dir())
+        self.assertTrue(self.dest.is_dir())  # the root is never guessed at
 
     def test_undo_removes_the_bucket_folders_it_emptied(self):
         organizer.apply_plan(self.plan, dry_run=False, journal_path=self.journal)

@@ -148,7 +148,7 @@ class Credentials:
         username and a bad password take the same time to reject and the
         response cannot be used to enumerate usernames.
         """
-        user_ok = hmac.compare_digest(self.username, username or "")
+        user_ok = constant_time_equal(self.username, username or "")
         password_ok = verify_password(password or "", self.password_hash)
         return user_ok and password_ok
 
@@ -269,7 +269,7 @@ class SessionStore:
         session = self.get(session_id)
         if session is None or not token:
             return False
-        return hmac.compare_digest(session.csrf_token, token)
+        return constant_time_equal(session.csrf_token, token)
 
     def revoke(self, session_id: str | None) -> None:
         if not session_id:
@@ -317,8 +317,24 @@ class LoginThrottle:
     def _recent_locked(self, client: str) -> list[float]:
         cutoff = time.time() - self.lockout
         recent = [t for t in self._failures.get(client, []) if t > cutoff]
-        self._failures[client] = recent
+        if recent:
+            self._failures[client] = recent
+        else:
+            # Nothing recent: forget the client rather than keep an empty
+            # record for every address that ever reached the login.
+            self._failures.pop(client, None)
         return recent
+
+
+def constant_time_equal(left: str, right: str) -> bool:
+    """Compare two strings without leaking where they differ.
+
+    hmac.compare_digest refuses str arguments containing non-ASCII characters
+    — it raises rather than returning False — so a username such as "José",
+    or any accented character typed into the login form, would crash the
+    request. Comparing the UTF-8 bytes accepts every string.
+    """
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
 def parse_cookies(header: str | None) -> dict[str, str]:

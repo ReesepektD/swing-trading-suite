@@ -247,8 +247,15 @@ def apply_probe_payload(video: VideoFile, payload: dict) -> VideoFile:
     """
     container = payload.get("format") or {}
     streams = payload.get("streams") or []
+    # Embedded cover art is reported as a video stream too. Left in, an audio
+    # file with a 600x600 album cover would be filed as a 480p video.
     video_stream = next(
-        (s for s in streams if s.get("codec_type") == "video"), None
+        (
+            s for s in streams
+            if s.get("codec_type") == "video"
+            and not (s.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
     )
 
     duration = _as_float(container.get("duration"))

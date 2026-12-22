@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import secrets
 import ssl
+import sys
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -30,7 +32,8 @@ from .auth import (
 )
 from .metadata import VideoFile, ffprobe_path, probe
 from .organizer import (
-    ACTIONS, DEFAULT_RULE, MOVE, PROBE_DEPENDENT_RULES, RULES, apply_plan, plan_moves,
+    ACTIONS, DEFAULT_RULE, JOURNAL_DIR, MOVE, PROBE_DEPENDENT_RULES, RULES,
+    apply_plan, plan_moves,
 )
 from .scanner import ProbeCache, scan
 from .sorter import summarise
@@ -38,6 +41,15 @@ from .sorter import summarise
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 8 * 1024 * 1024
 DEFAULT_PORT = 8770
+
+# How long a connection may sit silent before its thread is reclaimed, and how
+# long a client gets to complete a TLS handshake.
+IDLE_TIMEOUT_SECONDS = 60
+HANDSHAKE_TIMEOUT_SECONDS = 10
+
+
+class SortRefused(Exception):
+    """A sort was not started because it could not have been undone."""
 
 
 class SorterService:
@@ -170,7 +182,16 @@ class SorterService:
         # cannot direct a write anywhere the rules would not have sent it.
         plan = self.plan(body)
         with self._lock:
-            return apply_plan(plan, dry_run=False)
+            try:
+                return apply_plan(plan, dry_run=False)
+            except OSError as exc:
+                # Individual file failures are reported per file; an OSError
+                # escaping apply_plan means the journal itself could not be
+                # written, and a sort that cannot be recorded is not started.
+                raise SortRefused(
+                    f"cannot write the undo journal, so nothing was moved ({exc}). "
+                    f"Check that {JOURNAL_DIR} is writable."
+                ) from exc
 
     def browse(self, raw: str | None) -> dict:
         target = self.resolve(raw) if raw else self.root
@@ -203,7 +224,20 @@ def _unchanged(previous: VideoFile, current: VideoFile) -> bool:
 class SorterHandler(BaseHTTPRequestHandler):
     server_version = "StellarSorter/1.0"
     protocol_version = "HTTP/1.1"
+    # Applied to the socket by StreamRequestHandler: a keep-alive connection
+    # that goes quiet gives its thread back instead of holding it forever.
+    timeout = IDLE_TIMEOUT_SECONDS
     service: SorterService  # injected via the server instance
+
+    def setup(self) -> None:
+        # The TLS handshake happens here, in this connection's own thread. If
+        # it ran inside accept() — the default when a listening socket is
+        # wrapped — one client that connected and then said nothing would
+        # stall the accept loop and lock every other user out.
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+            self.request.do_handshake()
+        super().setup()
 
     # -- routing ----------------------------------------------------------
 
@@ -329,6 +363,8 @@ class SorterHandler(BaseHTTPRequestHandler):
         """Run a service call, mapping its exceptions onto status codes."""
         try:
             self._send_json(produce())
+        except SortRefused as exc:
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
         except PermissionError as exc:
             self._send_error_json(HTTPStatus.FORBIDDEN, str(exc))
         except FileNotFoundError as exc:
@@ -454,6 +490,17 @@ class SorterHandler(BaseHTTPRequestHandler):
         pass
 
 
+class SorterHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        # A port scan, a browser rejecting a self-signed certificate or a
+        # client that simply went away is routine on a LAN, not a traceback.
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, TimeoutError, ConnectionError)):
+            return
+        super().handle_error(request, client_address)
+
+
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -461,13 +508,12 @@ def is_loopback(host: str) -> bool:
     return host in LOOPBACK_HOSTS
 
 
-def serve(
+def build_server(
     root: Path | str,
     *,
     start_path: Path | str | None = None,
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
-    open_browser: bool = True,
     use_cache: bool = True,
     credentials: Credentials | None = None,
     allow_no_auth: bool = False,
@@ -475,13 +521,13 @@ def serve(
     skip_directories: tuple[str, ...] = (),
     tls_cert: Path | str | None = None,
     tls_key: Path | str | None = None,
-) -> None:
-    """Run the UI server until interrupted.
+) -> SorterHTTPServer:
+    """Construct the server without starting it. ``httpd.service`` is its state.
 
-    Refuses to start when it would listen beyond this machine without a login,
-    unless ``allow_no_auth`` says that was deliberate. The sorter moves files,
-    and a NAS is exactly where forgetting to set a password would be
-    expensive — so the guard catches the accident, not the informed choice.
+    Refuses when it would listen beyond this machine without a login, unless
+    ``allow_no_auth`` says that was deliberate. The sorter moves files, and a
+    NAS is exactly where forgetting to set a password would be expensive — so
+    the guard catches the accident, not the informed choice.
     """
     if credentials is None and not is_loopback(host) and not allow_no_auth:
         raise ValueError(
@@ -510,12 +556,47 @@ def serve(
     )
 
     handler = type("BoundSorterHandler", (SorterHandler,), {"service": service})
-    httpd = ThreadingHTTPServer((host, port), handler)
-    httpd.daemon_threads = True
+    httpd = SorterHTTPServer((host, port), handler)
+    httpd.service = service
+    httpd.uses_tls = context is not None
     if context is not None:
-        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        httpd.socket = context.wrap_socket(
+            httpd.socket, server_side=True,
+            # Deferred to SorterHandler.setup(); see the note there.
+            do_handshake_on_connect=False,
+        )
+    return httpd
 
-    scheme = "https" if context else "http"
+
+def journal_dir_problem() -> str | None:
+    """Why undo journals cannot be written, or None when they can.
+
+    Checked at startup so a mis-owned config volume is reported before the
+    first sort is attempted, not as a failure in the middle of one.
+    """
+    try:
+        JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+        probe_file = JOURNAL_DIR / f".write-test-{secrets.token_hex(4)}"
+        probe_file.write_text("")
+        probe_file.unlink()
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def serve(
+    root: Path | str,
+    *,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+    open_browser: bool = True,
+    **options,
+) -> None:
+    """Run the UI server until interrupted. Options are :func:`build_server`'s."""
+    httpd = build_server(root, host=host, port=port, **options)
+    service = httpd.service
+
+    scheme = "https" if httpd.uses_tls else "http"
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"{scheme}://{shown_host}:{port}/"
 
@@ -526,8 +607,13 @@ def serve(
         print("    note: ffprobe not found \u2014 duration/resolution/codec unavailable")
     if service.require_auth:
         print(f"    login: {service.credentials.username}")
+    problem = journal_dir_problem()
+    if problem:
+        print(f"    WARNING: cannot write undo journals to {JOURNAL_DIR}")
+        print(f"             ({problem})")
+        print("             Sorting is refused until this is fixed, since it could not be undone.")
     if not is_loopback(host):
-        if context is None:
+        if not httpd.uses_tls:
             print(f"    WARNING: serving plain HTTP on {host}.")
             print("             Passwords and traffic cross the network unencrypted.")
         if not service.require_auth:
